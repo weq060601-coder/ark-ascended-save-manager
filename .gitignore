@@ -1,0 +1,11 @@
+# Only allow the source files listed below into the repository.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/tests/
+!/tests/test_backups.py
+!/Save Backups/
+!/Save Backups/ark_save_backup.py
+!/Save Backups/ark_save_gui.pyw
+!/Save Backups/ARK-存档管理.cmd
