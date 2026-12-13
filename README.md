@@ -2,9 +2,24 @@
 
 Windows 单机存档的中文桌面工具。可以按地图查看备份时间线、预览清理范围，并在退出游戏后回到指定时间点。只用 Python 标准库，无需游戏插件。
 
-## v1.1.0 · Windows x64
+## 普通玩家下载 · Windows 10 / 11 x64
 
-[下载免安装版 ZIP](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.1.0/ARKSaveManager-v1.1.0-Windows-x64.zip) · [版本说明](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/tag/v1.1.0)
+**[下载一键安装器 ARKSaveManager-Setup-v1.2.0.exe](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.0/ARKSaveManager-Setup-v1.2.0.exe)**
+
+1. 登录有仓库访问权限的 GitHub 账号，下载上面的 EXE。无需下载源码、解压 ZIP 或安装 Python。
+2. 双击安装器。核对自动找到的 Steam 游戏目录，点 **一键安装并启用**。未找到时点「浏览」，选择包含 `ShooterGame` 的游戏根目录。
+3. 安装器会核对计划任务和后台监视进程的响应，再打开管理器。以后照常用 Steam 启动方舟即可。管理器会最小化到任务栏。查看「设置与更新」里的「随游戏启动运行中」确认状态。
+
+### 常见问题
+
+- **安装在哪里？** 程序放在游戏目录下的 `Save Backups\ARKSaveManagerApp\v1.2.0`，默认备份库是 `Save Backups\Auto Backups`，沿用同一目录里的既有配置和保留策略。安装器运行时会临时解包到 Windows 临时目录。安装完成后可删除下载的安装器。
+- **每次都会打开吗？** 当前用户登录后，Windows 启动后台监视程序，每两秒检查游戏进程。启动时若已有窗口则复用，不重复开窗。手动关窗口不会停止定时备份，同一局不会反复弹窗。监视程序意外退出时，任务计划程序每分钟尝试重新启动。电脑未登录、任务被禁用、程序被阻止或游戏盘未就绪时，不能保证联动。检测到进程与成功生成存档备份是两件事。
+- **如何恢复或停用？** 在「设置与更新」里点「一键启用」重新配置，或点「停用」关闭两个任务。游戏尚未生成存档时，先正常进入一次单机游戏并保存。卸载前先停用、关闭管理器，只移除程序版本文件夹及其快捷方式，保留存档与备份库。
+- **旧版如何升级？** 退出旧窗口。如果旧版使用另一目录，先在旧管理器里停用两项任务，并记下自定义备份目录。安装后在设置中重新选择原备份库。安装器不会移动旧快照。程序和安装包未经代码签名，请核对发布页提供的文件哈希。
+
+## 免安装版与源码
+
+[下载免安装版 ZIP](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.0/ARKSaveManager-v1.2.0-Windows-x64.zip) · [版本说明](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/tag/v1.2.0)
 
 1. 将 ZIP 完整解压到可写、位置固定的文件夹。双击 `ARKSaveManager.exe`，请保留同级的 `_internal` 目录。此版本无需安装 Python。
 2. 打开「设置与更新」，核对自动识别的 Steam 游戏根目录与备份目录。默认备份库在游戏目录的 `Save Backups\Auto Backups`。切换备份库前先关闭游戏，选择空目录或已有备份库，再保存目录。各库独立保存保留策略，旧库不会移动或删除。请避免同时运行多个版本。
@@ -40,11 +55,11 @@ Windows Python 3.12+，需安装 Tkinter 和 Python Launcher。将源码的 `Sav
 
 ## 构建与测试
 
-Windows x64 下在源码根目录执行以下命令构建目录式程序。发布包包含 Python 与打包工具的许可说明。
+Windows x64 下在源码根目录执行以下命令构建免安装版和一键安装器。发布包包含 Python 与打包工具的许可说明。
 
 ```powershell
 python -m pip install pyinstaller==6.22.3
-python -m PyInstaller --onedir --windowed --noupx --name ARKSaveManager "Save Backups\ark_save_gui.pyw"
+.\package.ps1
 ```
 
 

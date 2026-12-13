@@ -6,14 +6,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import winreg
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "weq060601-coder/ark-ascended-save-manager"
 URL = "https://github.com/" + REPO
 FROZEN = getattr(sys, "frozen", False)
-HOME = Path(sys.executable if FROZEN else __file__).resolve().parent
+BIN = Path(sys.executable if FROZEN else __file__).resolve().parent
+HOME = BIN.parent.parent if FROZEN and BIN.parent.name == "ARKSaveManagerApp" else BIN
 CONFIG = HOME / "locations.json"
 GAME = Path("ShooterGame/Binaries/Win64/ArkAscended.exe")
 AUTO = "ARK Survival Ascended - Save Backup (5 min)"
@@ -105,25 +107,57 @@ def powershell(script, env=None, wait=True):
     return result.stdout.decode("utf8", "replace").strip()
 
 
-def task_action(action):
+def heartbeat(home=HOME):
+    try:
+        atomic(home / "watch-status.json", {"pid": os.getpid(), "time": time.time(),
+               "version": VERSION, "program": str(Path(sys.executable).resolve())})
+    except OSError:
+        # A read-only/offline drive must not prevent the next game detection.
+        pass
+
+
+def watching(home=HOME, program=None, since=0):
+    try:
+        status = json.loads((home / "watch-status.json").read_text(encoding="utf8"))
+        return (status["version"] == VERSION and status["time"] >= since
+                and 0 <= time.time() - status["time"] < 45
+                and (not program or Path(status["program"]) == Path(program)))
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+
+
+def task_action(action, home=HOME, program=None):
     if action not in ("status", "enable", "disable", "test"):
         raise ValueError("未知任务操作")
     exe, *args = command("--auto")
-    env = {"ARK_A": AUTO, "ARK_W": WATCH, "ARK_EXE": exe, "ARK_HOME": str(HOME),
+    if program:
+        exe, args = str(program), ["--auto"]
+    env = {"ARK_A": AUTO, "ARK_W": WATCH, "ARK_EXE": exe, "ARK_HOME": str(home),
            "ARK_AUTOCMD": subprocess.list2cmdline(args),
-           "ARK_WATCHCMD": subprocess.list2cmdline(command("--watch")[1:]), "ARK_OP": action}
+           "ARK_WATCHCMD": "--watch" if program else subprocess.list2cmdline(command("--watch")[1:]), "ARK_OP": action}
     return powershell(r"""
 $names = @($env:ARK_A, $env:ARK_W)
 $tasks = @(Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -in $names })
 if ($env:ARK_OP -eq 'status') {
     foreach ($name in $names) {
         $t = $tasks | Where-Object { $_.TaskName -eq $name }
-        if ($t) { Write-Output ([string]$t.State) } else { Write-Output 'Missing' }
+        if (!$t) { Write-Output 'Missing' }
+        elseif ($t.Actions.WorkingDirectory -ne $env:ARK_HOME) {
+            if ($t.State -eq 'Disabled' -and (Split-Path -Leaf $t.Actions.Execute) -in @('ARKSaveManager.exe','pythonw.exe') -and $t.Actions.Arguments -match '(--watch|--auto| auto)$') {
+                Write-Output 'InactiveCopy'
+            } else { Write-Output 'Elsewhere' }
+        }
+        else { Write-Output ([string]$t.State) }
     }
     exit 0
 }
 foreach ($task in $tasks) {
-    if ($task.Actions.WorkingDirectory -ne $env:ARK_HOME) { throw 'Another installation owns these tasks.' }
+    if ($task.Actions.WorkingDirectory -ne $env:ARK_HOME) {
+        if ($env:ARK_OP -eq 'enable' -and $task.State -eq 'Disabled' -and
+            (Split-Path -Leaf $task.Actions.Execute) -in @('ARKSaveManager.exe','pythonw.exe') -and
+            $task.Actions.Arguments -match '(--watch|--auto| auto)$') { continue }
+        throw 'Another installation owns these tasks.'
+    }
 }
 if ($env:ARK_OP -eq 'disable') {
     foreach ($t in $tasks) {
@@ -136,18 +170,42 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $timers = @((New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)), (New-ScheduledTaskTrigger -AtLogOn -User $user))
+$recovery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $argsList = @($env:ARK_AUTOCMD, $env:ARK_WATCHCMD)
 for ($i=0; $i -lt 2; $i++) {
     $a = New-ScheduledTaskAction -Execute $env:ARK_EXE -Argument $argsList[$i] -WorkingDirectory $env:ARK_HOME
-    $spec = New-ScheduledTask -Action $a -Trigger $timers[$i] -Principal $p -Settings $s
+    $triggers = @($timers[$i])
+    if ($i -eq 1) { $triggers += $recovery }
+    $spec = New-ScheduledTask -Action $a -Trigger $triggers -Principal $p -Settings $s
     if ($env:ARK_OP -eq 'test') { Write-Output $a.Arguments; continue }
     Register-ScheduledTask -TaskName $names[$i] -InputObject $spec -Force | Out-Null
 }
 if ($env:ARK_OP -eq 'enable') {
-    if ((Get-ScheduledTask -TaskName $env:ARK_W).State -eq 'Running') { Stop-ScheduledTask -TaskName $env:ARK_W }
+    if ((Get-ScheduledTask -TaskName $env:ARK_W).State -eq 'Running') {
+        Stop-ScheduledTask -TaskName $env:ARK_W
+        for ($i=0; $i -lt 20; $i++) {
+            if ((Get-ScheduledTask -TaskName $env:ARK_W).State -ne 'Running') { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
     Start-ScheduledTask -TaskName $env:ARK_W
 }
 """, env)
+
+
+def enable_and_verify(home=HOME, program=None):
+    if "Elsewhere" in task_action("status", home, program).split():
+        raise RuntimeError("另一个目录已配置方舟任务。请在原目录的管理器中检查，避免重复安装。")
+    since = time.time()
+    task_action("enable", home, program)
+    # Require a fresh response from the watcher started by the scheduler.
+    for _ in range(36):
+        if watching(home, program, since):
+            states = task_action("status", home, program).split()
+            if states in (["Ready", "Running"], ["Running", "Running"]):
+                return
+        time.sleep(0.5)
+    raise RuntimeError("未收到监视进程响应。请检查 Windows 任务计划程序和安全软件，再重新启用。")
 
 
 def notify(text):

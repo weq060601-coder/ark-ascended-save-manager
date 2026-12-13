@@ -9,4 +9,7 @@
 !/Save Backups/ark_save_backup.py
 !/Save Backups/ark_save_gui.pyw
 !/Save Backups/ark_runtime.py
+!/Save Backups/ark_setup.pyw
+!/tests/test_setup.py
+!/package.ps1
 !/Save Backups/ARK-存档管理.cmd

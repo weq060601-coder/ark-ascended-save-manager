@@ -11,6 +11,11 @@ import ark_runtime as runtime
 TITLE = "方舟存档管理"
 
 
+def new_session(previous, current):
+    # A fast restart can replace one PID with another between two polls.
+    return bool(current) and not previous.intersection(current)
+
+
 def watch_game():
     import subprocess
     import time
@@ -32,36 +37,49 @@ def watch_game():
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     game_names = {"arkascended.exe", "arkascended_be.exe"}
 
-    def game_is_open():
+    def game_processes():
         snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
         if snapshot == wintypes.HANDLE(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
+            found = set()
             entry = ProcessEntry()
             entry.size = ctypes.sizeof(entry)
             more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
             while more:
                 if entry.name.lower() in game_names:
-                    return True
+                    found.add(entry.pid)
                 more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
-            return False
+            return found
         finally:
             kernel.CloseHandle(snapshot)
 
     import ark_save_backup as saves
 
     def launch(flag):
-        subprocess.Popen(runtime.command(flag), cwd=runtime.HOME, creationflags=subprocess.CREATE_NO_WINDOW)
+        return subprocess.Popen(runtime.command(flag), cwd=runtime.HOME, creationflags=subprocess.CREATE_NO_WINDOW)
 
-    was_open = False
+    last_pids = set()
+    next_pulse = 0
+    retry = None
     last = None
     previous = {}
     while True:
-        is_open = game_is_open()
-        if is_open and not was_open:
-            launch("--minimized")
+        if time.monotonic() >= next_pulse:
+            runtime.heartbeat()
+            next_pulse = time.monotonic() + 10
+        pids = game_processes()
+        if new_session(last_pids, pids):
+            retry = 0
+            child = launch("--minimized")
             previous, last = {}, None
-        if is_open:
+        elif pids and retry is not None and child.poll() is not None:
+            if child.returncode and retry < 2:
+                retry += 1
+                child = launch("--minimized")
+            else:
+                retry = None
+        if pids:
             try:
                 saved, _ = runtime.locations()
                 times = saves.world_times(saved)
@@ -73,11 +91,11 @@ def watch_game():
                 previous = times
             except (OSError, ValueError):
                 pass
-        if was_open and not is_open:
+        if last_pids and not pids:
             time.sleep(3)
-            if not game_is_open():
+            if not game_processes():
                 launch("--exit-backup")
-        was_open = is_open
+        last_pids = pids
         time.sleep(2)
 
 
@@ -372,6 +390,9 @@ def show_gui(minimized):
             win.focus_set()
 
         def task_status(self):
+            if hasattr(self, "next_status"):
+                self.root.after_cancel(self.next_status)
+            self.next_status = self.root.after(60000, self.task_status)
             task = self.pool.submit(runtime.task_action, "status")
 
             def poll():
@@ -380,12 +401,18 @@ def show_gui(minimized):
                     return
                 if task.exception():
                     self.task_label.configure(text="任务状态未知")
+                    self.task_detail = "无法查询 Windows 计划任务"
                     return
                 states = task.result().split()
                 enabled = states[:1] in (["Ready"], ["Running"])
-                self.task_label.configure(text="每 5 分钟检查一次" if enabled else "定时备份未启用")
+                running = states[1:] == ["Running"] and runtime.watching()
+                self.task_label.configure(text="每 5 分钟 · 联动正常" if enabled and running else
+                                          "游戏联动未就绪" if enabled else "定时备份未启用")
+                if "Elsewhere" in states:
+                    self.task_detail = "已由另一安装目录管理定时任务"
+                    return
                 self.task_detail = ("定时备份" + ("已启用" if enabled else "未启用") + "   ·   随游戏启动" +
-                                    ("运行中" if states[1:] == ["Running"] else "未运行"))
+                                    ("运行中" if running else "未就绪"))
             poll()
 
         def toggle_pin(self):
@@ -549,7 +576,7 @@ def show_gui(minimized):
                         "为当前用户创建或更新每 5 分钟备份及登录监视任务？游戏退出后也会检查一次。",
                         parent=win):
                     return
-                background_job(lambda: runtime.task_action(action),
+                background_job(runtime.enable_and_verify if action == "enable" else lambda: runtime.task_action(action),
                                "已启用自动备份与游戏联动" if action == "enable" else "已停用两个任务")
 
             tk.Frame(body, bg=border, height=1).pack(fill="x", pady=8)
@@ -991,10 +1018,12 @@ def show_gui(minimized):
         with contextlib.suppress(tk.TclError):
             root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72)
         manager = SaveManager(root)
-        if not saves.SAVED.is_dir() or not saves.ARCHIVE.is_dir():
+        if not (saves.SAVED.parent.parent / runtime.GAME).is_file() or not saves.ARCHIVE.is_dir():
             manager.status.configure(text="请在设置中选择有效的游戏和备份目录。")
             if not minimized:
                 root.after(200, manager.settings)
+        elif not saves.SAVED.is_dir():
+            manager.status.configure(text="请先进入单机地图并保存，管理器会自动识别存档。")
         if minimized:
             root.iconify()
         elif "--retention" in sys.argv:
