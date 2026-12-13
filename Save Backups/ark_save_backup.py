@@ -18,9 +18,10 @@ from datetime import datetime
 from pathlib import Path
 
 
-BACKUP_DIR = Path(__file__).resolve().parent
-SAVED = BACKUP_DIR.parent / "ShooterGame" / "Saved"
-ARCHIVE = BACKUP_DIR / "Auto Backups"
+import ark_runtime as runtime
+
+BACKUP_DIR = runtime.HOME
+SAVED, ARCHIVE = runtime.locations()
 FOLDERS = ("SavedArksLocal", "LocalProfiles", "SaveGames")
 MAP_ROOT, *SHARED_FOLDERS = FOLDERS
 SETTINGS = Path("Config/Windows/GameUserSettings.ini")
@@ -83,29 +84,48 @@ def files_for_map(files, name):
     return {relative: value for relative, value in files.items() if relative.startswith(prefixes)}
 
 
-def detected_map(saved):
-    # A disk write is evidence of a saved world, not of a player still in-game.
+def marker(saved):
+    try:
+        path = saved / "ARKSaveManager.map"
+        name, state = path.read_text(encoding="utf8").splitlines()
+        map_folder(name)
+        return name, state == "playing" and 0 <= time.time() - path.stat().st_mtime <= 20
+    except (ValueError, OSError):
+        return None, False
+
+
+def world_times(saved):
     root = saved / MAP_ROOT
-    if not root.is_dir() or root.is_symlink() or root.is_junction():
+    times = {}
+    if root.is_dir() and not root.is_symlink() and not root.is_junction():
+        for folder in root.iterdir():
+            if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+                continue
+            for world in folder.glob("*.ark"):
+                for suffix in ("", "-wal", "-journal"):
+                    path = world.with_name(world.name + suffix)
+                    try:
+                        if not path.is_symlink():
+                            stamp = path.stat().st_mtime_ns
+                            times[folder.name] = max(stamp, times.get(folder.name, 0))
+                    except FileNotFoundError:
+                        pass
+    return times
+
+
+def detected_map(saved):
+    name, active = marker(saved)
+    if active:
+        return name, True
+    times = world_times(saved)
+    if not times:
         return None, False
-    now = time.time()
-    recent = set()
-    for folder in root.iterdir():
-        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
-            continue
-        for world in folder.glob("*.ark"):
-            for suffix in ("", "-wal", "-journal"):
-                file = world.with_name(world.name + suffix)
-                try:
-                    if not file.is_symlink() and 0 <= now - file.stat().st_mtime <= 600:
-                        recent.add(folder.name)
-                except FileNotFoundError:
-                    continue
-    if len(recent) != 1:
-        return None, False
-    name = recent.pop()
-    map_folder(name)
-    return name, True
+    newest = max(times.values())
+    choices = [n for n, t in times.items() if t == newest]
+    recent = 0 <= time.time() - newest / 1e9 <= 600
+    if len(choices) == 1 and recent:
+        return choices[0], True
+    return None, False
 
 
 def last_configured_map(saved):
@@ -119,13 +139,34 @@ def last_configured_map(saved):
     return name if (saved / map_folder(name)).is_dir() else None
 
 
-def backup_map(saved, kind):
+def backup_map(saved, kind, archive=None):
     name, active = detected_map(saved)
-    if active or kind == "auto":
+    if active:
         return name
-    if game_is_running():
+    known = last_configured_map(saved)
+    if kind == "manual":
+        return None if game_is_running() else known
+    # Continue following the last unambiguous save for delayed mod/profile writes.
+    times = world_times(saved)
+    if not times:
         return None
-    return last_configured_map(saved)
+    latest = max(times.values())
+    choices = [n for n, t in times.items() if t == latest]
+    if len(choices) != 1:
+        return None
+    candidate = choices[0]
+    if known and known != candidate:
+        return None
+    if archive and (archive / "last-world.json").is_file():
+        try:
+            last = read_json(archive / "last-world.json")
+            if last["name"] == candidate or latest > last["stamp"]:
+                return candidate
+        except (KeyError, ValueError, TypeError, OSError):
+            pass
+    if kind == "exit" and candidate == known:
+        return candidate
+    return None
 
 
 def scan(root, map_name, raw=False):
@@ -147,9 +188,11 @@ def scan(root, map_name, raw=False):
 def active_mods(saved):
     config = saved / SETTINGS
     if not config.exists():
-        return []
+        return None
     match = ACTIVE_MODS.search(config.read_bytes())
-    if not match or not match[2].strip():
+    if not match:
+        return None
+    if not match[2].strip():
         return []
     values = [piece.strip() for piece in match[2].split(b",") if piece.strip()]
     if not all(piece.isdigit() for piece in values):
@@ -201,19 +244,21 @@ class Retention:
     hourly_hours: int = 24
     daily_days: int = 7
     rescue: int = 0
+    min_free_gib: int = 0
+    limit_gib: int = 0
 
     def __post_init__(self):
         if self.mode not in MODES:
             raise ValueError("未知的保留策略")
         for key, value in asdict(self).items():
-            if key != "mode" and (type(value) is not int or not (0 if key == "rescue" else 1) <= value <= 9999):
+            if key != "mode" and (type(value) is not int or not (0 if key in ("rescue", "min_free_gib", "limit_gib") else 1) <= value <= 9999):
                 raise ValueError("保留数量和时间须为 1 到 9999 的整数")
         if not self.full_hours < self.hourly_hours < self.daily_days * 24:
             raise ValueError("每小时保留的截止时间须晚于全部保留，且早于按天保留的截止时间")
 
     @property
     def enabled(self):
-        return self.mode != "all" or self.rescue > 0
+        return self.mode != "all" or self.rescue > 0 or self.limit_gib > 0
 
     def description(self):
         return {"all": "自动备份全部保留", "count": f"自动备份保留最近 {self.count} 份",
@@ -226,7 +271,7 @@ def load_policy(archive):
         data = read_json(archive / POLICY_FILE)
     except FileNotFoundError:
         return Retention()
-    if not isinstance(data, dict) or data.keys() != asdict(Retention()).keys():
+    if not isinstance(data, dict) or not (asdict(Retention()).keys() - {"limit_gib", "min_free_gib"}) <= data.keys() <= asdict(Retention()).keys():
         raise ValueError("保留策略文件不完整")
     return Retention(**data)
 
@@ -242,10 +287,41 @@ def save_policy(archive, policy):
             temp.unlink(missing_ok=True)
 
 
-def retention_plan(entries, policy, now, only_map=None):
+def pinned(path):
+    return (path / ".pinned").exists()
+
+
+def toggle_pin(archive, path):
+    with archive_lock(archive):
+        if path not in snapshots(archive) or path.is_junction() or path.is_symlink():
+            raise ValueError("快照不存在或路径异常")
+        flag = path / ".pinned"
+        if pinned(path):
+            flag.unlink()
+            return False
+        flag.touch(exist_ok=False)
+        return True
+
+
+def measure(paths):
+    records = {}
+    for path in paths:
+        for item in path.rglob("*"):
+            if item.is_file() and not item.is_symlink():
+                stat = item.stat()
+                row = records.setdefault((stat.st_dev, stat.st_ino), (stat.st_nlink, stat.st_size, []))
+                row[2].append(path)
+    return list(records.values())
+
+
+def retention_plan(entries, policy, now, only_map=None, sizes=None):
+    entries = dict(entries)
+    candidates = []
+    locked = {p for p in entries if pinned(p)}
+
     # Preview and execution share this planner. Old collections have no single map.
     groups = {}
-    for path, info in entries:
+    for path, info in entries.items():
         match = re.fullmatch(r"\d{8}-\d{6}-\d{6}-(auto|before-restore)", path.name)
         name = info.get("map")
         if not match or not name or (only_map and name != only_map):
@@ -282,6 +358,34 @@ def retention_plan(entries, policy, now, only_map=None):
                 seen.add(bucket)
             if i and discard:
                 remove.append(path)
+            if i and path not in locked:
+                candidates.append((stamp, path))
+    remove = set(remove) - locked
+    if policy.limit_gib:
+        sizes = measure(entries) if sizes is None else sizes
+        total = sum(size for _, size, _ in sizes)
+        by_path = {}
+        for links, size, paths in sizes:
+            if links == len(paths):
+                ref = [links, size]
+                for p in paths:
+                    by_path.setdefault(p, []).append(ref)
+
+        def release(p):
+            nonlocal total
+            for ref in by_path.get(p, ()):
+                ref[0] -= 1
+                if not ref[0]:
+                    total -= ref[1]
+
+        for p in remove:
+            release(p)
+        for _, p in sorted(candidates):
+            if total <= policy.limit_gib * 2**30:
+                break
+            if p not in remove:
+                remove.add(p)
+                release(p)
     return sorted(remove, reverse=True)
 
 
@@ -301,6 +405,7 @@ def checked_files(path, info):
             raise ValueError(f"跳过重定向文件 {path.name}")
         if item.is_file():
             actual.add(item)
+    actual.discard(path / ".pinned")
     if actual != set(expected) | {path / "snapshot.json"}:
         raise ValueError(f"快照文件清单不一致 {path.name}")
     return expected
@@ -313,18 +418,30 @@ def prune_after_auto(archive, latest, name):
         return
     if archive.is_symlink() or archive.is_junction():
         raise ValueError("备份目录已重定向，取消清理")
-    entries = {p: read_json(p / "snapshot.json") for p in snapshots(archive)}
-    plan = retention_plan(entries.items(), policy, time.time(), name)
+    entries = {}
+    for p in snapshots(archive):
+        try:
+            entries[p] = manifest(p)
+        except Exception:
+            logging.warning("发现异常清单，暂停本次清理 %s", p.name)
+            return
+    plan = [p for p in retention_plan(entries.items(), policy, time.time())
+            if entries[p].get("map") == name]
     if not plan:
         return
     info = entries[latest]
     if latest in plan or info["map"] != name or info["raw"] or not latest.name.endswith("-auto"):
         raise ValueError("最新自动备份异常，取消清理")
+    if info.get("mods") is None and any(entries[p].get("mods") for p in plan):
+        logging.warning("未确认 Mod 配置，暂停本次清理")
+        return
     for item, checksum in checked_files(latest, info).items():
         if digest(item) != checksum:
             raise ValueError(f"新备份校验失败，取消清理 {item.name}")
     for path in plan:
         try:
+            if pinned(path):
+                continue
             checked_files(path, entries[path])
             shutil.rmtree(path)
             logging.info("按保留策略清理 %s %s", name, path.name)
@@ -332,11 +449,114 @@ def prune_after_auto(archive, latest, name):
             logging.warning("跳过清理 %s：%s", path.name, error)
 
 
+def manifest(path):
+    if path.is_symlink() or path.is_junction():
+        raise ValueError("快照目录已重定向")
+    info = read_json(path / "snapshot.json")
+    if not isinstance(info, dict) or not isinstance(info.get("files"), dict) or not isinstance(info.get("source"), dict):
+        raise ValueError("快照清单不完整")
+    if type(info.get("raw")) is not bool or not isinstance(info.get("created"), str):
+        raise ValueError("快照属性缺失")
+    datetime.fromisoformat(info["created"])
+    mods = info.get("mods")
+    if mods is not None and (not isinstance(mods, list) or not all(isinstance(m, str) and m.isdigit() for m in mods)):
+        raise ValueError("Mod 清单无效")
+    info["mods"] = None if not mods and not info.get("mods_known") else mods
+    expected = {k for k in info["source"] if info["raw"] or not k.endswith(SIDECARS)}
+    if set(info["files"]) != expected:
+        raise ValueError("快照文件与来源清单不一致")
+    for key, checksum in info["files"].items():
+        check_path(key)
+        if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
+            raise ValueError("校验值缺失")
+    names = snapshot_maps(info)
+    if not names:
+        raise ValueError("快照没有地图")
+    for name in names:
+        prefix = map_folder(name) + "/"
+        if not any(key.startswith(prefix) and key.endswith(".ark") for key in expected):
+            raise ValueError("快照缺少地图文件")
+    if "map" in info and files_for_map(info["files"], info["map"]) != info["files"]:
+        raise ValueError("快照混入其他地图")
+    return info
+
+
+def check_world(file):
+    with file.open("rb") as f:
+        if f.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+            raise ValueError(f"地图为空或不是受支持的 SQLite 存档：{file.name}")
+    uri = file.resolve().as_uri() + "?mode=ro&immutable=1"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError(f"地图数据库损坏：{file.name}")
+        if not conn.execute("SELECT 1 FROM game LIMIT 1").fetchone():
+            raise ValueError(f"地图没有游戏记录：{file.name}")
+
+
+def identities(path, files):
+    stats = {}
+    for key in files:
+        try:
+            s = (path / "Saved" / check_path(key)).stat()
+        except OSError:
+            return {}
+        stats[key] = [s.st_ino, s.st_size, s.st_mtime_ns]
+    return stats
+
+
+def validate(path, cache=None):
+    info = manifest(path)
+    cache = {} if cache is None else cache
+    for key, expected in info["files"].items():
+        item = path / "Saved" / check_path(key)
+        if not item.resolve().is_relative_to(path.resolve()):
+            raise ValueError("快照路径已重定向")
+        s = item.stat()
+        inode = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, key.endswith(".ark"))
+        if inode not in cache:
+            if key.endswith(".ark"):
+                check_world(item)
+            cache[inode] = digest(item)
+        if cache[inode] != expected:
+            raise ValueError(f"哈希不匹配：{key}")
+    return info
+
+
+def health(archive):
+    results, cache = {}, {}
+    with archive_lock(archive):
+        for path in sorted(archive.glob("[0-9]*"), reverse=True):
+            if path.is_dir():
+                try:
+                    validate(path, cache)
+                    results[path.name] = ""
+                except Exception as error:
+                    results[path.name] = str(error)
+    return results
+
+
+def ensure_space(folder, required, policy):
+    available = shutil.disk_usage(folder).free
+    if available < required + policy.min_free_gib * 2**30:
+        raise OSError(f"{folder.drive} 空间不足，需 {required / 2**20:.0f} MiB 并预留 {policy.min_free_gib} GiB")
+
+
+def limits(archive):
+    try:
+        return load_policy(archive)
+    except (TypeError, ValueError, OSError):
+        logging.exception("策略不可读，本次只备份不清理")
+        return Retention()
+
+
 def latest_regular(archive, map_name):
     for path in snapshots(archive):
-        info = read_json(path / "snapshot.json")
-        if not info["raw"] and map_name in snapshot_maps(info):
-            return path, info
+        try:
+            info = manifest(path)
+            if not info["raw"] and map_name in snapshot_maps(info):
+                return path, info
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            logging.warning("跳过无效快照 %s", path.name)
     return None, {"source": {}, "files": {}, "mods": []}
 
 
@@ -353,10 +573,35 @@ def make_backup(saved, archive, kind, map_name, raw=False):
         raise RuntimeError("存档目录为空")
     if not raw and not any(name.startswith(f"{map_folder(map_name)}/") and name.endswith(".ark") for name in source):
         raise RuntimeError(f"地图 {map_label(map_name)} 还没有写入磁盘的存档")
+    policy = limits(archive)
     previous, old = latest_regular(archive, map_name)
-    if kind == "auto" and old.get("map") == map_name and source == old["source"] and mods == old["mods"]:
+    if (kind == "auto" and old.get("map") == map_name and source == old["source"]
+            and mods == old["mods"] and previous):
+        # Skip unchanged content only if the last verified file identity still matches.
+        saved_stats = old.get("verified", {})
+        if saved_stats and saved_stats == identities(previous, old["files"]):
+            return None
+    if previous and not raw:
+        try:
+            validate(previous)
+        except Exception:
+            logging.exception("旧快照损坏，改为从游戏完整复制")
+            previous = None
+            old = {"source": {}, "files": {}, "mods": []}
+    if (kind == "auto" and previous and old.get("map") == map_name and source == old["source"]
+            and mods == old["mods"]):
         return None
+    if not raw:
+        for key in source:
+            if key.endswith(".ark"):
+                with (saved / key).open("rb") as stream:
+                    if stream.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+                        raise ValueError("地图为空或格式异常，已停止备份")
 
+
+    required = sum(value[0] for key, value in source.items()
+                   if raw or not previous or signature(source, key) != signature(old["source"], key))
+    ensure_space(archive, required, policy)
     stage = Path(tempfile.mkdtemp(prefix=".backup-", dir=archive))
     try:
         records = {}
@@ -380,12 +625,19 @@ def make_backup(saved, archive, kind, map_name, raw=False):
         if scan(saved, map_name, raw) != source or active_mods(saved) != mods:
             raise BlockingIOError("游戏在备份期间写入，正在等待存档稳定")
         active_map, is_active = detected_map(saved)
-        if not raw and (is_active or kind == "auto") and active_map != map_name:
+        if not raw and is_active and active_map != map_name:
             raise BlockingIOError("地图已切换，正在重新检查")
         name = f"{timestamp()}-{kind}"
         info = {"created": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "map": map_name, "raw": raw, "mods": mods, "source": source, "files": records}
+                "map": map_name, "raw": raw, "mods": mods, "mods_known": mods is not None,
+                "source": source, "files": records}
+        info["verified"] = identities(stage, records)
         write_json(stage / "snapshot.json", info)
+        if not raw:
+            validate(stage)
+        elif any(digest(stage / "Saved" / k) != h for k, h in records.items()):
+            raise ValueError("回档前备份校验失败")
+        ensure_space(archive, 0, policy)
         return stage.rename(archive / name)
     finally:
         if stage.exists():
@@ -396,15 +648,19 @@ def backup_with_retry(saved, archive, kind):
     with archive_lock(archive):
         for attempt in range(3):
             try:
-                name = backup_map(saved, kind)
+                name = backup_map(saved, kind, archive)
                 if not name:
-                    if kind == "auto":
+                    if kind in ("auto", "exit"):
                         return None
                     raise RuntimeError("暂时无法识别唯一的地图。请等待游戏写入地图存档，或退出游戏后再试。")
-                path = make_backup(saved, archive, kind, name)
+                effective_kind = "auto" if kind == "exit" else kind
+                path = make_backup(saved, archive, effective_kind, name)
+                times = world_times(saved)
+                if name in times:
+                    runtime.atomic(archive / "last-world.json", {"name": name, "stamp": times[name]})
                 if path:
                     logging.info("备份完成 %s %s", name, path.name)
-                    if kind == "auto":
+                    if effective_kind == "auto":
                         try:
                             prune_after_auto(archive, path, name)
                         except Exception:
@@ -430,7 +686,8 @@ def require_game_closed():
 
 def check_path(name):
     path = Path(name)
-    if path.anchor or len(path.parts) < 2 or path.parts[0] not in FOLDERS or ".." in path.parts:
+    if (path.anchor or len(path.parts) < 2 or path.parts[0] not in FOLDERS or ".." in path.parts
+            or ":" in name or "\\" in name or path.as_posix() != name):
         raise ValueError("快照包含无效的存档路径")
     return path
 
@@ -458,11 +715,23 @@ def recover_restore(saved):
     logging.info("已撤销未完成的回档")
 
 
-def restore_snapshot(saved, archive, snapshot, map_name):
+SCOPES = ("world", "profile", "shared", "mods")
+
+
+def is_player_file(relative):
+    return ".arkprofile" in relative.name.lower()
+
+
+def restore_snapshot(saved, archive, snapshot, map_name, scopes=None):
+    scopes = set(SCOPES if scopes is None else scopes)
+    if not scopes or not scopes.issubset(SCOPES):
+        raise ValueError("请选择有效的回档范围")
     with archive_lock(archive):
         require_game_closed()
         recover_restore(saved)
-        info = read_json(snapshot / "snapshot.json")
+        if snapshot not in snapshots(archive):
+            raise ValueError("快照不在当前备份库")
+        info = validate(snapshot)
         if map_name not in snapshot_maps(info):
             raise ValueError("这份备份没有所选地图")
         map_target = map_folder(map_name)
@@ -470,7 +739,40 @@ def restore_snapshot(saved, archive, snapshot, map_name):
             stage = Path(tmp) / "transaction"
             incoming = stage / "incoming"
             incoming.mkdir(parents=True)
-            for name, checksum in files_for_map(info["files"], map_name).items():
+            targets = []
+            files = files_for_map(info["files"], map_name)
+            current = scan(saved, map_name, raw=True)
+            selected = set()
+            if "world" in scopes or "profile" in scopes:
+                prefix = map_target + "/"
+                if "profile" in scopes and not any(
+                    key.startswith(prefix) and is_player_file(Path(key)) for key in files
+                ) and any(key.startswith(prefix) and is_player_file(Path(key)) for key in current):
+                    raise ValueError("快照缺少独立角色文件，已停止。取消勾选角色即可保留现有角色文件。")
+                partial = ("world" in scopes) != ("profile" in scopes)
+                if partial and "world" not in scopes and not any(
+                        n.startswith(prefix) and n.endswith(".ark") for n in current):
+                    raise ValueError("当前地图不存在，无法单独恢复角色")
+                targets.append(map_target)
+                for name in files:
+                    if name.startswith(prefix) and ("profile" if is_player_file(Path(name)) else "world") in scopes:
+                        selected.add(name)
+                if partial:
+                    for name in current:
+                        if name.startswith(prefix) and ("profile" if is_player_file(Path(name)) else "world") not in scopes:
+                            target = incoming / check_path(name)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(saved / name, target)
+            for scope, folder in (("profile", "LocalProfiles"), ("shared", "SaveGames")):
+                if scope in scopes:
+                    subset = {key for key in files if key.startswith(folder + "/")}
+                    if subset:
+                        targets.append(folder)
+                        selected.update(subset)
+            ensure_space(saved, sum((snapshot / "Saved" / key).stat().st_size for key in selected),
+                         limits(archive) if saved.drive == archive.drive else Retention())
+            for name in selected:
+                checksum = files[name]
                 relative = check_path(name)
                 target = incoming / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -478,8 +780,7 @@ def restore_snapshot(saved, archive, snapshot, map_name):
                 if digest(target) != checksum:
                     raise RuntimeError(f"快照校验失败 {name}")
 
-            targets = [map_target, *SHARED_FOLDERS]
-            if active_mods(saved) != info["mods"]:
+            if "mods" in scopes and info["mods"] is not None and active_mods(saved) != info["mods"]:
                 mods = ",".join(info["mods"]).encode("ascii")
                 if not re.fullmatch(rb"[0-9,]*", mods):
                     raise ValueError("快照里的 Mod 列表无效")
@@ -498,6 +799,10 @@ def restore_snapshot(saved, archive, snapshot, map_name):
                 (incoming / SETTINGS).write_bytes(data)
                 targets.append(SETTINGS.as_posix())
 
+            if not targets:
+                raise ValueError("没有可恢复的所选数据")
+            if current != scan(saved, map_name, raw=True):
+                raise RuntimeError("备份准备期间存档已变化，请重试")
             require_game_closed()
             rescue = make_backup(saved, archive, "before-restore", map_name, raw=True)
             require_game_closed()
@@ -574,7 +879,7 @@ def menu():
                         name = maps[0]
                     else:
                         raise RuntimeError("这份快照没有可选地图")
-                    print(f"{map_label(name)} 回档到 {info['created']}，启用 Mod：{','.join(info['mods']) or '无'}")
+                    print(f"{map_label(name)} 回档到 {info['created']}，启用 Mod：{','.join(info['mods'] or []) or '无或未知'}")
                     if input("所选地图、共用角色和 Mod 存档会回到该时间点。输入 YES 确认：").strip() == "YES":
                         rescue = restore_snapshot(SAVED, ARCHIVE, selected, name)
                         print(f"回档完成。回档前的进度已备份：{rescue.name}")
@@ -585,10 +890,40 @@ def menu():
             print(f"操作未完成：{err}")
 
 
+def run_auto(kind="auto"):
+    state = BACKUP_DIR / "auto-status.json"
+    try:
+        previous = read_json(state)
+        failures = int(previous.get("failures", 0))
+    except (OSError, TypeError, ValueError, AttributeError):
+        failures = 0
+    try:
+        ARCHIVE.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(filename=ARCHIVE / "backup.log", encoding="utf-8", level=logging.INFO,
+                            format="%(asctime)s %(levelname)s %(message)s")
+        path = backup_with_retry(SAVED, ARCHIVE, kind)
+        if path:
+            runtime.atomic(state, {"time": datetime.now().isoformat(timespec="seconds"),
+                                   "failures": 0, "last": path.name if path else "无变更"})
+        return 0
+    except Exception as error:
+        failures += 1
+        logging.exception("自动备份失败")
+        with contextlib.suppress(OSError):
+            runtime.atomic(state, {"time": datetime.now().isoformat(timespec="seconds"),
+                                   "failures": failures, "error": str(error)})
+        if failures == 2 or failures % 12 == 0 or (failures == 1 and "空间不足" in str(error)):
+            with contextlib.suppress(OSError):
+                runtime.notify(f"方舟自动备份失败 {failures} 次 · {error}")
+        return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="ARK: Survival Ascended save backups")
     parser.add_argument("mode", nargs="?", choices=("menu", "auto", "backup"), default="menu")
     args = parser.parse_args()
+    if args.mode == "auto":
+        return run_auto()
     ARCHIVE.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=ARCHIVE / "backup.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")

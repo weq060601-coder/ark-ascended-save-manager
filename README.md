@@ -2,51 +2,35 @@
 
 Windows 单机存档的中文桌面工具。可以按地图查看备份时间线、预览清理范围，并在退出游戏后回到指定时间点。只用 Python 标准库，无需游戏插件。
 
-## 快速开始
+## v1.1.0 · Windows x64
 
-1. 安装 Windows 版 Python 3.12 或更新版本，包含 Tkinter 和 Python Launcher。开发测试使用 Python 3.13。
-2. 下载并解压源码。只把 `Save Backups` 文件夹放到游戏安装根目录，使它与 `ShooterGame` 同级。首次使用前请另存一份重要存档。
-3. 双击 `Save Backups\ARK-存档管理.cmd`。如果系统找不到启动器，可以在该目录运行 `python -B -X utf8 ark_save_gui.pyw`。
-4. 先点「备份最近的地图」，确认左侧地图和时间线正确，再按需配置下方计划任务。所有快照、策略和日志都保存在同一游戏目录下的 `Save Backups\Auto Backups`。
+[下载免安装版 ZIP](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.1.0/ARKSaveManager-v1.1.0-Windows-x64.zip) · [版本说明](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/tag/v1.1.0)
 
-仅支持默认的 `ShooterGame\Saved` 单机目录。自定义用户数据目录、专用服务器和在线角色不在支持范围内。
+1. 将 ZIP 完整解压到可写、位置固定的文件夹。双击 `ARKSaveManager.exe`，请保留同级的 `_internal` 目录。此版本无需安装 Python。
+2. 打开「设置与更新」，核对自动识别的 Steam 游戏根目录与备份目录。默认备份库在游戏目录的 `Save Backups\Auto Backups`。切换备份库前先关闭游戏，选择空目录或已有备份库，再保存目录。各库独立保存保留策略，旧库不会移动或删除。请避免同时运行多个版本。
+3. 在同一窗口点「一键启用」。Windows 计划任务会每 5 分钟检查一次，并在用户登录时开启后台监视。启动游戏会打开最小化窗口，游戏退出后再检查一次。关闭 GUI 不影响计划任务。「停用」关闭这两项任务。若已有其他目录注册的同名任务，请先确认原安装位置，避免重复配置。
+4. 先做一次手动备份，再点「健康检查」。检查结果包含无法显示在时间线中的损坏清单。异常文件不会被自动修复。建议将重要快照另存到不同物理磁盘。
+5. 「检查更新」由用户手动触发，不会下载安装或上传存档。私有仓库需要访问权限。若无法自动检查，可登录 GitHub 查看发布说明。免安装包未进行代码签名。
 
-## 备份如何选择地图
+### 源码运行与升级
 
-每次自动检查只读取最近 10 分钟内有 `.ark`、`.ark-wal` 或 `.ark-journal` 写入的地图。有且仅有一张时才备份，数据没有变化则跳过。切图后多张地图同时符合条件会暂时跳过。游戏尚未写入磁盘的进度无法备份，检查间隔也不等于游戏存盘间隔。
+Windows Python 3.12+，需安装 Tkinter 和 Python Launcher。将源码的 `Save Backups` 文件夹放到游戏根目录，与 `ShooterGame` 同级。双击 `ARK-存档管理.cmd` 或从该文件夹运行 `python -B -X utf8 ark_save_gui.pyw`。从旧源码版升级时，先退出 GUI，复制三个 Python 文件和启动器，保留原备份目录和配置，重新启用任务以刷新监视进程。
 
-手动备份使用同样的判断。无法唯一识别且游戏已退出时，尝试使用配置中的 `LastMapPlayed`。左侧地图列表用于浏览时间线和选择回档目标。
+仅支持默认的 `ShooterGame\Saved` 单机目录和具有非空 game 表的 SQLite 地图。自定义用户数据目录、专用服务器和在线角色不在支持范围内。只分发存档管理器，不附带游戏、存档或游戏插件。
 
-## 自动备份和随游戏启动（可选）
+## 备份、健康检查与磁盘保护
 
-双击启动器只打开窗口。要启用后台功能，请在**游戏目录下的 Save Backups 文件夹**打开 PowerShell，检查并运行以下命令。通过当前用户的 Windows 计划任务每 5 分钟检查一次，并在登录后监视游戏进程。游戏启动时窗口会最小化打开，可从任务栏恢复。无需保持 GUI 开启。
+- 优先使用有效的本地地图标记。无需插件时，监视地图文件和 SQLite 日志写入，选取最近 10 分钟内唯一最新写入的地图。切图时会额外检查。写入时间完全相同则自动跳过。延迟的角色或共享写入可跟随上一次确认的地图。游戏退出后补查，未变化时跳过。若无法判断且游戏已退出，手动备份可使用 LastMapPlayed。
+- 备份处理已写入磁盘的内容，无法强制游戏存盘。磁盘时间不能完全代表正在游玩的地图。极快切图、强制结束、系统关机或监视程序未运行时，可能漏掉两个检查点之间的进度。备份按钮按最近地图工作，左侧列表用于浏览和回档。
+- 备份前检查空间。写入完成后验证来源清单、SHA-256、SQLite 结构与游戏记录，再发布快照。旧快照损坏会改为从游戏文件复制。连续两次自动备份失败或首次空间不足时尝试发送 Windows 通知，通知可见性受系统设置影响。备份日志位于备份库的 `backup.log`。
+- 「锁定」保护所选快照免于自动删除。「备份保留策略」提供按份数、天数或分时段保留，可另设回档前备份份数、容量目标与磁盘预留。单位为 GiB，0 表示关闭对应限制。预览按唯一文件估算，考虑硬链接。
+- 容量是软目标。全库先按日期从旧到新计算可释放的自动备份，实际只在对应地图新自动备份校验通过后清理该地图。手动、锁定、旧版多地图、每张地图最新的自动及回档前快照受保护，可能导致超出目标。低于预留空间时停止备份，不会先删旧档腾空间。
 
-```powershell
-$ErrorActionPreference = 'Stop'
-$dir = (Get-Location).Path
-$backup = (Resolve-Path -LiteralPath '.\ark_save_backup.py').Path
-$gui = (Resolve-Path -LiteralPath '.\ark_save_gui.pyw').Path
-if (!(Test-Path -LiteralPath '..\ShooterGame\Saved')) { throw 'Check game directory' }
-$pythonw = py -3 -c "import sys, tkinter, pathlib; assert sys.version_info >= (3,12); print(pathlib.Path(sys.executable).with_name('pythonw.exe'))"
-if (!$pythonw -or !(Test-Path -LiteralPath $pythonw)) { throw 'Python 3.12+ required' }
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$autoName = 'ARK Survival Ascended - Save Backup (5 min)'
-$watchName = 'ARK Survival Ascended - Open Save Manager with Game'
-if (Get-ScheduledTask -TaskName $autoName,$watchName -ErrorAction SilentlyContinue) { throw 'Existing ARK task found. Check Task Scheduler first.' }
-$auto = New-ScheduledTaskAction -Execute $pythonw -Argument ('-B -X utf8 "{0}" auto' -f $backup) -WorkingDirectory $dir
-$watch = New-ScheduledTaskAction -Execute $pythonw -Argument ('-B -X utf8 "{0}" --watch' -f $gui) -WorkingDirectory $dir
-$every5 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$logon = New-ScheduledTaskTrigger -AtLogOn -User $user
-$opts = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $autoName -Action $auto -Trigger $every5 -Principal $principal -Settings $opts
-Register-ScheduledTask -TaskName $watchName -Action $watch -Trigger $logon -Principal $principal -Settings $opts
-Start-ScheduledTask -TaskName $watchName
-```
+## 回档范围
 
-请在任务计划程序中检查上述两个任务。自动备份日志位于 `Auto Backups\backup.log`。停用时在任务计划程序中结束并禁用相应任务，保留备份文件夹。
+选中时间点后点「回档到所选时间点」，逐项确认地图、角色、共享数据、启用的 Mod 和顺序。回档前会显示 Mod 增减和顺序差异，读取不到快照配置时保留当前设置。地图恢复会替换地图目录，独立的 .arkprofile 文件和 LocalProfiles 随角色选项处理。存放于地图数据库内部的角色记录仍随地图恢复。共享数据指 SaveGames。单独回档可能影响角色、物品和建筑归属，建议优先完整回档。
 
-## 回档与保留策略
+### 注意事项
 
 - **回档前先退出游戏。** 选择地图和时间点后，检查 Mod 列表再确认。恢复会替换这张地图的目录、共享的 `LocalProfiles` 和 `SaveGames`，并恢复 `ActiveMods`。其他地图目录保持原样，但共享角色和 Mod 数据会受影响。工具不会下载安装 Mod。
 - 回档前会自动保存当前状态。恢复中断后，请先在 GUI 处理未完成的回档。只恢复自己信任的快照。
@@ -54,6 +38,14 @@ Start-ScheduledTask -TaskName $watchName
 - 保存策略时不删除文件。某张地图的新自动快照通过校验后，才会按当时的策略永久清理该地图的过期快照。
 - 支持 NTFS 硬链接复用未变文件，请勿直接编辑快照。游戏盘故障会同时影响原始存档和本地备份，重要进度请另存到其他设备。
 
-## 测试
+## 构建与测试
+
+Windows x64 下在源码根目录执行以下命令构建目录式程序。发布包包含 Python 与打包工具的许可说明。
+
+```powershell
+python -m pip install pyinstaller==6.22.3
+python -m PyInstaller --onedir --windowed --noupx --name ARKSaveManager "Save Backups\ark_save_gui.pyw"
+```
+
 
 在源码根目录执行 `python -B -X utf8 -m unittest discover -s tests -v`。测试使用合成存档和临时文件夹，覆盖单地图筛选、SQLite WAL、回档范围和保留策略。
