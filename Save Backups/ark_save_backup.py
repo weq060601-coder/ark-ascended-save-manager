@@ -4,11 +4,13 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import msvcrt
 import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,6 +84,211 @@ def snapshot_maps(info):
 def files_for_map(files, name):
     prefixes = tuple(f"{folder}/" for folder in (map_folder(name), *SHARED_FOLDERS))
     return {relative: value for relative, value in files.items() if relative.startswith(prefixes)}
+
+
+def world_file(info, name):
+    prefix = map_folder(name) + "/"
+    primary = prefix + name + ".ark"
+    if primary in info["files"]:
+        return primary
+    worlds = [key for key in info["files"] if key.startswith(prefix) and key.endswith(".ark")]
+    return worlds[0] if len(worlds) == 1 else None
+
+
+def world_write_time(info, name):
+    # The backup may include newer profile data while reusing an older map.
+    key = world_file(info, name)
+    if not key:
+        return "未知"
+    try:
+        source = info["source"]
+        stamps = [source[key][1]]
+        wal = source.get(key + "-wal")
+        if wal and wal[0] > 32:
+            stamps.append(wal[1])
+        if any(type(stamp) is not int or stamp <= 0 for stamp in stamps):
+            return "未知"
+        return datetime.fromtimestamp(max(stamps) // 1_000_000_000).strftime("%Y-%m-%d %H:%M:%S")
+    except (KeyError, TypeError, IndexError, OverflowError, OSError, ValueError):
+        return "未知"
+
+
+def riding_notice(snapshot, info, name):
+    """Read only the mounted-player references recognized in ASA v16 saves."""
+    key = world_file(info, name)
+    if not key or key + "-wal" in info["files"] or key + "-journal" in info["files"]:
+        return ""
+    try:
+        path = snapshot / "Saved" / check_path(key)
+        if not path.resolve().is_relative_to(snapshot.resolve()):
+            return ""
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute("SELECT value FROM custom WHERE key='SaveHeader' AND length(value)<=67108864").fetchone()
+            if not row or not isinstance(row[0], bytes) or not row[0].startswith(b"\x10\0"):
+                return ""
+            header = row[0]
+            # Each name table entry has a four-byte identifier and a string length.
+            fields = []
+            for field in (b"SavedRidingDino\0", b"ObjectProperty\0"):
+                offset = header.find(len(field).to_bytes(4, "little") + field)
+                if offset < 4:
+                    return ""
+                fields.append(header[offset - 4:offset] + bytes(4))
+            # ObjectProperty with a local 16-byte actor key and a two-byte type tag.
+            reference = b"".join(fields) + bytes(4) + (18).to_bytes(4, "little") + bytes(3)
+            # ASA stores the actor name at byte 20, after the fixed header and name length.
+            players = db.execute("SELECT substr(value, instr(value, ?)+?, 16) FROM game "
+                                 "WHERE substr(value, 21, 15)=? AND instr(value, ?)>0",
+                                 (reference, len(reference), b"PlayerPawnTest_", reference))
+            mounted = 0
+            for (actor,) in players:
+                if not isinstance(actor, bytes) or len(actor) != 16:
+                    continue
+                creature = db.execute("SELECT substr(value, 21, 21) FROM game WHERE key=?", (actor,)).fetchone()
+                if creature == (b"Qilin_Character_BP_C_",):
+                    mounted += 1
+            if mounted:
+                return f"存盘时有 {mounted} 名角色骑着麒麟。"
+    except (OSError, ValueError, sqlite3.Error):
+        # Unsupported saves still go through normal restore validation.
+        pass
+    return ""
+
+
+@dataclass(frozen=True)
+class LeashRepair:
+    world_hash: str
+    # Each entry identifies a leash, the byte offset of a local reference and its actor.
+    slots: tuple[tuple[bytes, int, bytes], ...]
+
+    @property
+    def count(self):
+        return len({actor for _, _, actor in self.slots})
+
+
+def leash_slots(db):
+    """Identify stale references only in the known ASA v16 local-object layout."""
+    data = dict(db.execute("SELECT key, value FROM custom WHERE key IN "
+                           "('SaveHeader','ActorTransforms','ActorTransformsDelta') AND length(value)<=67108864"))
+    header = data.get("SaveHeader")
+    transforms = data.get("ActorTransforms")
+    if not isinstance(header, bytes) or not header.startswith(b"\x10\0"):
+        return ()
+    if (not isinstance(transforms, bytes) or len(transforms) % 72 != 16
+            or not transforms.endswith(bytes(16)) or data.get("ActorTransformsDelta") != bytes(16)):
+        return ()
+
+    def name_id(name):
+        text = name.encode("ascii") + b"\0"
+        token = struct.pack("<I", len(text)) + text
+        index = header.find(token)
+        if index < 4 or header.find(token, index + 1) != -1:
+            raise ValueError("无法唯一识别拴绳存档字段")
+        return header[index - 4:index] + bytes(4)
+
+    leash_class = name_id("/Game/Extinction/Structures/DinoLeash/Structure_DinoLeash.Structure_DinoLeash_C")
+    qilin_class = name_id("/Game/Dragontopia/Dragons/Qilin/Qilin_Character_BP.Qilin_Character_BP_C")
+    active = name_id("Activated") + name_id("BoolProperty") + bytes(8) + b"\x10"
+    radius_tag = name_id("EffectRadius") + name_id("DoubleProperty") + struct.pack("<IIB", 0, 8, 0)
+    array_tag = (name_id("TetheredDinos") + name_id("ArrayProperty") + struct.pack("<I", 1)
+                 + name_id("ObjectProperty") + bytes(4))
+    after_array = name_id("RadiusSetting") + name_id("IntProperty")
+    actors = db.execute("SELECT key,value FROM game WHERE substr(value,1,8) IN (?,?) ORDER BY key",
+                        (leash_class, qilin_class))
+    leashes = {}
+    mounts = set()
+    for key, value in actors:
+        if not isinstance(key, bytes) or len(key) != 16 or key == bytes(16) or not isinstance(value, bytes):
+            continue
+        if value.startswith(leash_class) and value.startswith(b"Structure_DinoLeash_C_", 20):
+            leashes[key] = value
+        if value.startswith(qilin_class) and value.startswith(b"Qilin_Character_BP_C_", 20):
+            mounts.add(key)
+    if not leashes or not mounts:
+        return ()
+    positions = {}
+    for offset in range(0, len(transforms) - 16, 72):
+        key = transforms[offset:offset + 16]
+        if key in leashes or key in mounts:
+            xy = struct.unpack_from("<2d", transforms, offset + 16)
+            if key in positions or not all(math.isfinite(x) for x in xy):
+                return ()
+            positions[key] = xy
+
+    slots = []
+    for key, value in leashes.items():
+        if key not in positions:
+            continue
+        start = 20 + int.from_bytes(value[16:20], "little") + 6
+        if not value.startswith(active + radius_tag, start):
+            continue
+        radius_start = start + len(active) + len(radius_tag)
+        array_start = radius_start + 8
+        if not value.startswith(array_tag, array_start):
+            continue
+        radius = struct.unpack_from("<d", value, radius_start)[0]
+        size_start = array_start + len(array_tag)
+        if not math.isfinite(radius) or radius <= 0 or len(value) < size_start + 9:
+            continue
+        size, flags, count = struct.unpack_from("<IBI", value, size_start)
+        first = size_start + 9
+        end = first + count * 18
+        if flags or size != 4 + count * 18 or not value.startswith(after_array, end):
+            continue
+        # Local object slots are a two-byte tag followed by a 16-byte actor key.
+        if any(value[i:i + 2] != bytes(2) for i in range(first, end, 18)):
+            continue
+        for i in range(first, end, 18):
+            actor = value[i + 2:i + 18]
+            if actor in mounts and actor in positions and math.dist(positions[key], positions[actor]) > 2 * radius:
+                slots.append((key, i + 2, actor))
+    return tuple(slots)
+
+
+def leash_preview(snapshot, info, name):
+    key = world_file(info, name)
+    if not key or any(key + suffix in info["files"] for suffix in SIDECARS):
+        return None
+    try:
+        path = snapshot / "Saved" / check_path(key)
+        if not path.resolve().is_relative_to(snapshot.resolve()):
+            return None
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            slots = leash_slots(db)
+        return LeashRepair(info["files"][key], slots) if slots else None
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def repair_staged_leashes(path, repair):
+    # Only the verified copy in the restore transaction is writable here.
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone():
+            raise ValueError("地图数据库结构异常，已取消拴绳修复")
+        db.execute("PRAGMA journal_mode=DELETE")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not repair.slots or leash_slots(db) != repair.slots:
+                raise ValueError("拴绳记录已变化，请重新选择快照")
+            updates = {}
+            for key, offset, actor in repair.slots:
+                if key not in updates:
+                    original = db.execute("SELECT value FROM game WHERE key=?", (key,)).fetchone()[0]
+                    updates[key] = bytearray(original)
+                value = updates[key]
+                if value[offset:offset + 16] != actor:
+                    raise ValueError("拴绳对象不匹配，已取消回档")
+                # Empty slots in the original array use an all-zero local actor key.
+                value[offset:offset + 16] = bytes(16)
+            for key, value in updates.items():
+                if db.execute("UPDATE game SET value=? WHERE key=?", (value, key)).rowcount != 1:
+                    raise ValueError("拴绳修复写入失败")
+            if leash_slots(db):
+                raise ValueError("拴绳修复复查失败")
+    check_world(path)
 
 
 def marker(saved):
@@ -722,7 +929,7 @@ def is_player_file(relative):
     return ".arkprofile" in relative.name.lower()
 
 
-def restore_snapshot(saved, archive, snapshot, map_name, scopes=None):
+def restore_snapshot(saved, archive, snapshot, map_name, scopes=None, *, leash_repair=None):
     scopes = set(SCOPES if scopes is None else scopes)
     if not scopes or not scopes.issubset(SCOPES):
         raise ValueError("请选择有效的回档范围")
@@ -734,6 +941,11 @@ def restore_snapshot(saved, archive, snapshot, map_name, scopes=None):
         info = validate(snapshot)
         if map_name not in snapshot_maps(info):
             raise ValueError("这份备份没有所选地图")
+        if leash_repair is not None:
+            world_key = world_file(info, map_name)
+            if ("world" not in scopes or not world_key or info["files"][world_key] != leash_repair.world_hash
+                    or any(world_key + suffix in info["files"] for suffix in SIDECARS)):
+                raise ValueError("拴绳修复与当前地图不匹配，请重新选择快照")
         map_target = map_folder(map_name)
         with tempfile.TemporaryDirectory(prefix=".restore-", dir=saved) as tmp:
             stage = Path(tmp) / "transaction"
@@ -780,6 +992,9 @@ def restore_snapshot(saved, archive, snapshot, map_name, scopes=None):
                 if digest(target) != checksum:
                     raise RuntimeError(f"快照校验失败 {name}")
 
+            if leash_repair is not None:
+                repair_staged_leashes(incoming / check_path(world_key), leash_repair)
+
             if "mods" in scopes and info["mods"] is not None and active_mods(saved) != info["mods"]:
                 mods = ",".join(info["mods"]).encode("ascii")
                 if not re.fullmatch(rb"[0-9,]*", mods):
@@ -824,7 +1039,9 @@ def restore_snapshot(saved, archive, snapshot, map_name, scopes=None):
             except BaseException:
                 recover_restore(saved)
                 raise
-            logging.info("地图 %s 已回档到 %s；操作前已备份到 %s", map_name, snapshot.name, rescue.name)
+            logging.info("地图 %s 已回档到 %s；操作前已备份到 %s；范围 %s；快照地图写盘 %s；解除远程拴绳 %d 只",
+                         map_name, snapshot.name, rescue.name, ",".join(sorted(scopes)), world_write_time(info, map_name),
+                         leash_repair.count if leash_repair else 0)
             return rescue
 
 
@@ -879,8 +1096,12 @@ def menu():
                         name = maps[0]
                     else:
                         raise RuntimeError("这份快照没有可选地图")
-                    print(f"{map_label(name)} 回档到 {info['created']}，启用 Mod：{','.join(info['mods'] or []) or '无或未知'}")
-                    if input("所选地图、共用角色和 Mod 存档会回到该时间点。输入 YES 确认：").strip() == "YES":
+                    print(f"{map_label(name)} 备份时间 {info['created']}，地图写盘 {world_write_time(info, name)}")
+                    print(f"启用 Mod：{','.join(info['mods'] or []) or '无或未知'}")
+                    notice = riding_notice(selected, info, name)
+                    if notice:
+                        print(notice)
+                    if input("生物位置随地图恢复。恢复所选地图、共用角色和 Mod 存档请输入 YES：").strip() == "YES":
                         rescue = restore_snapshot(SAVED, ARCHIVE, selected, name)
                         print(f"回档完成。回档前的进度已备份：{rescue.name}")
             elif action == "3":

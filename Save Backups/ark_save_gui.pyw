@@ -187,6 +187,7 @@ def show_gui(minimized):
             self.health_results = {}
             self.task_detail = "正在读取任务状态…"
             self.snapshot_ids = None
+            self.same_world = {}
             self.maps = []
             self.browsing_map = None
             self.last_map = None
@@ -296,8 +297,8 @@ def show_gui(minimized):
 
             rows = tk.Frame(timeline.content, bg=card)
             rows.pack(fill="both", expand=True)
-            self.tree = ttk.Treeview(rows, columns=("when", "kind"), show="headings", selectmode="browse", height=7)
-            for key, title, width in (("when", "备份时间", 181), ("kind", "来源", 77)):
+            self.tree = ttk.Treeview(rows, columns=("when", "world", "kind"), show="headings", selectmode="browse", height=7)
+            for key, title, width in (("when", "备份时间", 166), ("world", "地图写盘", 90), ("kind", "来源", 66)):
                 self.tree.heading(key, text=title, anchor="w")
                 self.tree.column(key, width=width, minwidth=55, stretch=key == "when", anchor="w")
             self.tree.tag_configure("alternate", background="#f7f9fc")
@@ -308,7 +309,7 @@ def show_gui(minimized):
 
             details = Panel(body)
             details.grid(row=0, column=1, sticky="nsew")
-            self.restore_button = ttk.Button(details.content, text="回档到所选时间点", style="Restore.TButton", command=self.restore)
+            self.restore_button = ttk.Button(details.content, text="恢复所选备份", style="Restore.TButton", command=self.restore)
             self.restore_button.pack(side="bottom", fill="x", pady=(10, 1))
             fields = tk.Frame(details.content, bg=card)
             fields.pack(fill="both", expand=True)
@@ -451,14 +452,22 @@ def show_gui(minimized):
                 return title
             self.start_operation(lambda: saves.health(saves.ARCHIVE), "正在校验所有备份…", report)
 
-        def restore_options(self, path, info, name):
+        def restore_options(self, path, info, name, riding, repair):
             try:
                 current = saves.active_mods(saves.SAVED)
             except (ValueError, OSError) as error:
                 messagebox.showerror("读取配置失败", str(error), parent=self.root)
                 return
             target = info.get("mods")
-            win, body, actions = self.dialog("选择回档范围", saves.map_label(name) + "   ·   " + time_label(info))
+            win, body, actions = self.dialog("选择回档范围", saves.map_label(name) + "   ·   备份 " + time_label(info))
+            world_note = f"地图写盘 {saves.world_write_time(info, name)}。生物位置随地图恢复。"
+            if riding:
+                world_note += "\n" + riding
+            if repair:
+                world_note += f"\n{repair.count} 只麒麟离装置超过两倍作用半径，仍在拴绳名单中。进图时可能被拉回。"
+            warning = self.label(body, world_note, size=9, color="#96501e")
+            warning.configure(wraplength=535)
+            warning.pack(anchor="w", pady=(0, 8))
             choices = {}
             labels = {"world": "地图、建筑和生物", "profile": "角色与本地档案",
                       "shared": "共享存档与 Mod 数据", "mods": "启用的 Mod 和顺序"}
@@ -470,6 +479,20 @@ def show_gui(minimized):
                 button.grid(row=i//2, column=i%2, sticky="w", padx=(0, 30), pady=5)
                 if key == "mods" and target is None:
                     button.state(["disabled"])
+            release = tk.BooleanVar(win, False)
+            if repair:
+                option = ttk.Checkbutton(grid, text="仅在本次恢复的地图副本中解除这些麒麟的拴绳（实验性）",
+                                         variable=release, style="Policy.TCheckbutton")
+                option.grid(row=2, column=0, columnspan=2, sticky="w", pady=5)
+
+                def sync_option(*_):
+                    if not choices["world"].get():
+                        release.set(False)
+                        option.state(["disabled"])
+                    else:
+                        option.state(["!disabled"])
+
+                choices["world"].trace_add("write", sync_option)
             tk.Frame(body, bg=border, height=1).pack(fill="x", pady=12)
             self.label(body, "Mod 变化", bold=True).pack(anchor="w")
             lines = ["当前    " + (mod_text(current) if current is not None else "未知"),
@@ -498,15 +521,26 @@ def show_gui(minimized):
                 selected = [k for k, var in choices.items() if var.get()]
                 if not selected:
                     return
+                chosen_repair = repair if release.get() and "world" in selected else None
+                detail = world_note if "world" in selected else ""
+                if chosen_repair:
+                    detail += f"\n将清除 {chosen_repair.count} 只麒麟的远程拴绳引用，保留原快照。"
                 if not messagebox.askyesno("确认回档",
-                        f"{saves.map_label(name)}  ·  {time_label(info)}\n\n" +
+                        f"{saves.map_label(name)}  ·  备份 {time_label(info)}\n\n" +
                         "、".join(labels[k] for k in selected) +
+                        ("\n\n" + detail if detail else "") +
                         "\n\n请先退出游戏。确认后将先备份当前进度，再替换勾选的内容。",
                         parent=win, icon="warning", default="no"):
                     return
                 win.destroy()
-                self.start_operation(lambda: saves.restore_snapshot(saves.SAVED, saves.ARCHIVE, path, name, selected),
-                                     "正在验证快照并备份当前进度…", lambda _: "已回档，操作前的进度已备份。")
+                def restore_selected():
+                    return saves.restore_snapshot(saves.SAVED, saves.ARCHIVE, path, name, selected,
+                                                  leash_repair=chosen_repair)
+
+                done = "已回档，操作前的进度已备份。"
+                if chosen_repair:
+                    done += f"已解除 {chosen_repair.count} 只麒麟的远程拴绳。"
+                self.start_operation(restore_selected, "正在验证快照并备份当前进度…", lambda _: done)
             ttk.Button(actions, text="下一步 · 确认回档", style="Primary.TButton", command=confirm).pack(side="right")
             ttk.Button(actions, text="取消", command=win.destroy).pack(side="right", padx=9)
             self.present(win)
@@ -891,12 +925,27 @@ def show_gui(minimized):
             selected = preferred or next(iter(self.tree.selection()), None)
             self.tree.delete(*self.tree.get_children())
             visible = []
+            earliest = {}
+            self.same_world.clear()
+            for identifier, (_, info, maps, _) in reversed(self.snapshots.items()):
+                if self.browsing_map not in maps:
+                    continue
+                key = saves.world_file(info, self.browsing_map)
+                if key and not any(key + suffix in info["files"] for suffix in saves.SIDECARS):
+                    first = earliest.setdefault(info["files"][key], identifier)
+                    if first != identifier:
+                        self.same_world[identifier] = first
             for identifier, (_, info, maps, kind) in self.snapshots.items():
                 if self.browsing_map not in maps:
                     continue
                 label = ("异常" if self.health_results.get(identifier) else
                          "已锁定" if saves.pinned(self.snapshots[identifier][0]) else kind)
-                self.tree.insert("", "end", iid=identifier, values=(time_label(info), label),
+                when = time_label(info)
+                stamp = saves.world_write_time(info, self.browsing_map)
+                written = stamp
+                if stamp != "未知":
+                    written = stamp[11:] if stamp[:10] == when[:10] else stamp[:10]
+                self.tree.insert("", "end", iid=identifier, values=(when, written, label),
                                  tags=("alternate",) if len(visible) % 2 else ())
                 visible.append(identifier)
             self.count.configure(text=f"{len(visible)} 份快照")
@@ -929,12 +978,16 @@ def show_gui(minimized):
             selected = self.selected()
             if selected:
                 _, info, _, kind = selected
-                date, clock = time_label(info).split()
-                self.selected_date.configure(text=date)
-                self.selected_time.configure(text=clock)
+                stamp = saves.world_write_time(info, self.browsing_map)
+                self.selected_date.configure(text="地图写盘  " + stamp[:10])
+                self.selected_time.configure(text=stamp[11:] or "—")
                 count = len(saves.files_for_map(info["files"], self.browsing_map))
-                self.selected_summary.configure(text=f"{kind}备份 · {count} 个文件")
-                self.selected_maps.configure(text=f"{saves.map_label(self.browsing_map)} 地图、共用角色和 Mod 存档")
+                summary = f"{kind}备份  {time_label(info)}"
+                first = self.same_world.get(selected[0].name)
+                if first:
+                    summary += "\n相同地图存档  " + time_label(self.snapshots[first][1])
+                self.selected_summary.configure(text=summary)
+                self.selected_maps.configure(text=f"{saves.map_label(self.browsing_map)} 地图、共用角色和 Mod 存档 · {count} 个文件")
                 self.selected_mods.configure(text=mod_text(info["mods"]))
                 self.pin_button.configure(text="解锁" if saves.pinned(selected[0]) else "锁定")
                 if self.health_results.get(selected[0].name):
@@ -947,7 +1000,7 @@ def show_gui(minimized):
                     label.configure(text="")
             self.pin_button.configure(state="normal" if selected and self.future is None else "disabled")
             pending = (saves.SAVED / saves.PENDING).exists()
-            self.restore_button.configure(text="处理未完成的回档" if pending else "回档到所选时间点",
+            self.restore_button.configure(text="处理未完成的回档" if pending else "恢复所选备份",
                                           state="normal" if (pending or (selected and not self.health_results.get(selected[0].name))) and self.future is None else "disabled")
             self.backup_button.configure(state="normal" if self.future is None and not pending else "disabled")
             self.policy_button.configure(state="normal" if self.future is None else "disabled")
@@ -994,7 +1047,17 @@ def show_gui(minimized):
                 return
             path, info, _, _ = selected
             name = self.browsing_map
-            self.restore_options(path, info, name)
+
+            def inspect_world():
+                repair = saves.leash_preview(path, info, name)
+                riding = saves.riding_notice(path, info, name)
+                return riding, repair
+
+            def show_options(result):
+                self.restore_options(path, info, name, *result)
+                return "就绪"
+
+            self.start_operation(inspect_world, "正在读取地图拴绳和骑乘记录…", show_options)
 
         def open_folder(self):
             try:

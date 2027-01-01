@@ -4,7 +4,7 @@ Windows 单机存档的中文桌面工具。可以按地图查看备份时间线
 
 ## 普通玩家下载 · Windows 10 / 11 x64
 
-**[下载一键安装器 ARKSaveManager-Setup-v1.2.0.exe](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.0/ARKSaveManager-Setup-v1.2.0.exe)**
+**[下载一键安装器 ARKSaveManager-Setup-v1.2.1.exe](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.1/ARKSaveManager-Setup-v1.2.1.exe)**
 
 1. 直接下载上面的 EXE，无需登录 GitHub。无需下载源码、解压 ZIP 或安装 Python。
 2. 双击安装器。核对自动找到的 Steam 游戏目录，点 **一键安装并启用**。未找到时点「浏览」，选择包含 `ShooterGame` 的游戏根目录。
@@ -12,14 +12,14 @@ Windows 单机存档的中文桌面工具。可以按地图查看备份时间线
 
 ### 常见问题
 
-- **安装在哪里？** 程序放在游戏目录下的 `Save Backups\ARKSaveManagerApp\v1.2.0`，默认备份库是 `Save Backups\Auto Backups`，沿用同一目录里的既有配置和保留策略。安装器运行时会临时解包到 Windows 临时目录。安装完成后可删除下载的安装器。
+- **安装在哪里？** 程序放在游戏目录下的 `Save Backups\ARKSaveManagerApp\v1.2.1`，默认备份库是 `Save Backups\Auto Backups`，沿用同一目录里的既有配置和保留策略。安装器运行时会临时解包到 Windows 临时目录。安装完成后可删除下载的安装器。
 - **每次都会打开吗？** 当前用户登录后，Windows 启动后台监视程序，每两秒检查游戏进程。启动时若已有窗口则复用，不重复开窗。手动关窗口不会停止定时备份，同一局不会反复弹窗。监视程序意外退出时，任务计划程序每分钟尝试重新启动。电脑未登录、任务被禁用、程序被阻止或游戏盘未就绪时，不能保证联动。检测到进程与成功生成存档备份是两件事。
 - **如何恢复或停用？** 在「设置与更新」里点「一键启用」重新配置，或点「停用」关闭两个任务。游戏尚未生成存档时，先正常进入一次单机游戏并保存。卸载前先停用、关闭管理器，只移除程序版本文件夹及其快捷方式，保留存档与备份库。
 - **旧版如何升级？** 退出旧窗口。如果旧版使用另一目录，先在旧管理器里停用两项任务，并记下自定义备份目录。安装后在设置中重新选择原备份库。安装器不会移动旧快照。程序和安装包未经代码签名，请核对发布页提供的文件哈希。
 
 ## 免安装版与源码
 
-[下载免安装版 ZIP](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.0/ARKSaveManager-v1.2.0-Windows-x64.zip) · [版本说明](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/tag/v1.2.0)
+[下载免安装版 ZIP](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/download/v1.2.1/ARKSaveManager-v1.2.1-Windows-x64.zip) · [版本说明和 SHA-256 校验文件](https://github.com/weq060601-coder/ark-ascended-save-manager/releases/tag/v1.2.1)
 
 1. 将 ZIP 完整解压到可写、位置固定的文件夹。双击 `ARKSaveManager.exe`，请保留同级的 `_internal` 目录。此版本无需安装 Python。
 2. 打开「设置与更新」，核对自动识别的 Steam 游戏根目录与备份目录。默认备份库在游戏目录的 `Save Backups\Auto Backups`。切换备份库前先关闭游戏，选择空目录或已有备份库，再保存目录。各库独立保存保留策略，旧库不会移动或删除。请避免同时运行多个版本。
@@ -43,7 +43,15 @@ Windows Python 3.12+，需安装 Tkinter 和 Python Launcher。将源码的 `Sav
 
 ## 回档范围
 
-选中时间点后点「回档到所选时间点」，逐项确认地图、角色、共享数据、启用的 Mod 和顺序。回档前会显示 Mod 增减和顺序差异，读取不到快照配置时保留当前设置。地图恢复会替换地图目录，独立的 .arkprofile 文件和 LocalProfiles 随角色选项处理。存放于地图数据库内部的角色记录仍随地图恢复。共享数据指 SaveGames。单独回档可能影响角色、物品和建筑归属，建议优先完整回档。
+时间线分别列出备份创建时间和地图写盘时间。后者根据备份清单中的地图文件和 SQLite 写入日志时间估算。角色或 Mod 数据可能单独更新，多份备份可能包含完全相同的地图。选中快照后，详情会提示内容相同的较早地图备份。
+
+点「恢复所选备份」，逐项确认地图、角色、共享数据、启用的 Mod 和顺序。回档前会显示 Mod 增减和顺序差异，读取不到快照配置时保留当前设置。地图恢复会替换地图目录，独立的 .arkprofile 文件和 LocalProfiles 随角色选项处理。存放于地图数据库内部的角色记录仍随地图恢复。共享数据指 SaveGames。单独回档可能影响角色、物品和建筑归属，建议优先完整回档。
+
+### 麒麟拴绳检查（实验性）
+
+管理器会检查能识别的 ASA v16 地图中的麒麟骑乘记录和恐龙电子围栏（Dino Leash）名单。麒麟与已开启装置的水平距离超过两倍作用半径，且名单中仍有对应引用时，回档窗口会提供解除选项。该选项默认关闭，勾选「地图、建筑和生物」时才可用。
+
+启用后，程序在本次恢复的地图副本中清除匹配的远程引用，并复查地图数据库。原始快照可用于再次普通回档。距离阈值用于筛选可疑记录，麒麟进图回家的原因和修复效果仍需游戏内验证。
 
 ### 注意事项
 

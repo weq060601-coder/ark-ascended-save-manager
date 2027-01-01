@@ -10,7 +10,7 @@ import time
 import urllib.request
 import winreg
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 REPO = "weq060601-coder/ark-ascended-save-manager"
 URL = "https://github.com/" + REPO
 FROZEN = getattr(sys, "frozen", False)

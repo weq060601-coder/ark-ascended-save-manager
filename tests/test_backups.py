@@ -1,6 +1,7 @@
 """Run with Python 3.12+ on Windows. All save data is synthetic."""
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
@@ -67,6 +68,10 @@ class BackupTests(unittest.TestCase):
             db.commit()
             os.utime(self.world, (time.time() - 7200,) * 2)
             first = self.auto()
+            info = backup.manifest(first)
+            written = backup.world_write_time(info, "North_WP")
+            wal = self.world.with_name(self.world.name + "-wal")
+            self.assertEqual(written, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wal.stat().st_mtime)))
         finally:
             db.close()
         self.world.write_bytes(b"new")
@@ -82,6 +87,99 @@ class BackupTests(unittest.TestCase):
         db = sqlite3.connect(self.world)
         try:
             self.assertEqual(db.execute("SELECT value FROM game").fetchone(), ("original",))
+        finally:
+            db.close()
+
+    def test_profile_only_change_preserves_world_time(self):
+        self.world.unlink()
+        self.write_world("unchanged")
+        first = backup.manifest(self.auto())
+        self.shared.write_bytes(b"new data")
+        second = backup.manifest(self.auto())
+        key = backup.world_file(first, "North_WP")
+        self.assertEqual(first["files"][key], second["files"][key])
+        self.assertEqual(backup.world_write_time(first, "North_WP"), backup.world_write_time(second, "North_WP"))
+        second["source"][key] = [0]
+        self.assertEqual(backup.world_write_time(second, "North_WP"), "未知")
+
+    def test_riding_notice_requires_player_reference_to_qilin(self):
+        self.world.unlink()
+        header = b"\x10\0"
+        for field_id, field in ((b"Ride", b"SavedRidingDino\0"), (b"Type", b"ObjectProperty\0")):
+            header += field_id + len(field).to_bytes(4, "little") + field
+        actor = bytes(range(16))
+        player = bytes(20) + b"PlayerPawnTest_Male_C_1\0"
+        mount = bytes(20) + b"Qilin_Character_BP_C_1\0"
+        reference = b"Ride" + bytes(4) + b"Type" + bytes(8) + b"\x12" + bytes(6) + actor
+        db = sqlite3.connect(self.world)
+        try:
+            db.execute("CREATE TABLE custom(key TEXT, value BLOB)")
+            db.execute("INSERT INTO custom VALUES ('SaveHeader', ?)", (header,))
+            db.execute("CREATE TABLE game(key BLOB PRIMARY KEY, value BLOB)")
+            db.execute("INSERT INTO game VALUES (?, ?)", (actor, mount))
+            db.execute("INSERT INTO game VALUES (?, ?)", (bytes(16), player))
+            db.commit()
+            unmounted = self.auto()
+            db.execute("UPDATE game SET value=? WHERE key=?", (player + reference, bytes(16)))
+            db.commit()
+            mounted = backup.make_backup(self.saved, self.archive, "before-restore", "North_WP", raw=True)
+        finally:
+            db.close()
+        self.assertEqual(backup.riding_notice(unmounted, backup.manifest(unmounted), "North_WP"), "")
+        self.assertIn("1 名角色骑着麒麟", backup.riding_notice(mounted, backup.manifest(mounted), "North_WP"))
+
+    def test_leash_repair_is_opt_in_and_changes_only_distant_qilin(self):
+        self.world.unlink()
+        names = ["/Game/Extinction/Structures/DinoLeash/Structure_DinoLeash.Structure_DinoLeash_C",
+                 "/Game/Dragontopia/Dragons/Qilin/Qilin_Character_BP.Qilin_Character_BP_C",
+                 "Activated", "BoolProperty", "EffectRadius", "DoubleProperty", "TetheredDinos",
+                 "ArrayProperty", "ObjectProperty", "RadiusSetting", "IntProperty"]
+        ids = {name: struct.pack("<Q", i) for i, name in enumerate(names, 10)}
+        header = b"\x10\0" + b"".join(ids[name][:4] + struct.pack("<I", len(name) + 1) + name.encode() + b"\0"
+                                     for name in names)
+        leash, far, near, other = [bytes([i]) * 16 for i in range(1, 5)]
+        transforms = b"".join(struct.pack("<16s7d", actor, x, 0, 0, 0, 0, 0, 1)
+                              for actor, x in [(leash, 0), (far, 30000), (near, 100), (other, 40000)]) + bytes(16)
+        label = b"Structure_DinoLeash_C_123\0"
+        value = ids[names[0]] + bytes(8) + struct.pack("<I", len(label)) + label + bytes(6)
+        value += ids["Activated"] + ids["BoolProperty"] + bytes(8) + b"\x10"
+        value += ids["EffectRadius"] + ids["DoubleProperty"] + struct.pack("<IIBd", 0, 8, 0, 6000)
+        value += ids["TetheredDinos"] + ids["ArrayProperty"] + struct.pack("<I", 1) + ids["ObjectProperty"]
+        value += struct.pack("<IIBI", 0, 58, 0, 3) + b"\0\0" + far + b"\0\0" + near + b"\0\0" + other
+        value += ids["RadiusSetting"] + ids["IntProperty"]
+        mount = ids[names[1]] + bytes(12) + b"Qilin_Character_BP_C_2\0"
+        rows = {leash: value, far: mount, near: mount, other: bytes(20) + b"Other_C_2\0"}
+        db = sqlite3.connect(self.world)
+        try:
+            db.execute("CREATE TABLE custom(key TEXT, value BLOB)")
+            db.executemany("INSERT INTO custom VALUES (?,?)", [("SaveHeader", header), ("ActorTransforms", transforms),
+                                                              ("ActorTransformsDelta", bytes(16))])
+            db.execute("CREATE TABLE game(key BLOB PRIMARY KEY, value BLOB)")
+            db.executemany("INSERT INTO game VALUES (?,?)", rows.items())
+            db.commit()
+        finally:
+            db.close()
+        snapshot = self.auto()
+        info = backup.manifest(snapshot)
+        plan = backup.leash_preview(snapshot, info, "North_WP")
+        self.assertEqual(plan.slots, ((leash, value.index(far), far),))
+        with patch.object(backup, "game_is_running", return_value=False):
+            backup.restore_snapshot(self.saved, self.archive, snapshot, "North_WP")
+            self.assertEqual(backup.digest(self.world), plan.world_hash)
+            with self.assertRaises(ValueError):
+                backup.restore_snapshot(self.saved, self.archive, snapshot, "North_WP", ["shared"], leash_repair=plan)
+            stale = backup.LeashRepair(plan.world_hash, ((leash, value.index(near), near),))
+            with self.assertRaises(ValueError):
+                backup.restore_snapshot(self.saved, self.archive, snapshot, "North_WP", leash_repair=stale)
+            self.assertEqual(backup.digest(self.world), plan.world_hash)
+            rescue = backup.restore_snapshot(self.saved, self.archive, snapshot, "North_WP", leash_repair=plan)
+        self.assertEqual(backup.digest(rescue / "Saved" / self.world.relative_to(self.saved)), plan.world_hash)
+        self.assertEqual(backup.validate(snapshot), info)
+        rows[leash] = value.replace(far, bytes(16))
+        db = sqlite3.connect(self.world)
+        try:
+            self.assertEqual(dict(db.execute("SELECT * FROM game")), rows)
+            self.assertEqual(backup.leash_slots(db), ())
         finally:
             db.close()
 
